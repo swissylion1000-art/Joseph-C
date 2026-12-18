@@ -1,3 +1,5 @@
+![Discord](https://img.shields.io/discord/1583375681633648705?logo=discord&logoColor=white&label=Discord&color=5865F2)
+
 A C-like programming language made in the likeness of JoJo's Bizarre Adventure's Joseph Joestar.
 
 The compiler is named Jonathan and is included in the releases section for Windows and Linux.
