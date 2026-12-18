@@ -98,6 +98,7 @@ static int error_count = 0;
 
 // Reports an error to stderr. Takes a printf-style format string. The compiler
 // keeps going after an error so that one run can report several problems.
+// FIXME: track line/column numbers in Lexer so errors actually show where it broke
 static void joseph_panic(const char *fmt, ...) {
     int n = (int)(sizeof(PANIC_LINES) / sizeof(PANIC_LINES[0]));
     va_list ap;
@@ -168,6 +169,7 @@ Token next_token(Lexer *l) {
         while ((isalnum((unsigned char)*p) || *p == '_') && n < 63) t.text[n++] = *p++;
     } else if (*p == '"') {
         // No escape sequences yet: a string runs to the next double quote.
+        // FIXME: no escape sequences yet (\n, \", \\, etc.) and truncates silently at 63 chars
         t.type = TOK_STRING;
         p++;
         while (*p && *p != '"' && n < 63) t.text[n++] = *p++;
@@ -508,6 +510,7 @@ ASTNode *parse_statement(Lexer *l) {
     // Print statement: your next line is( ... );
     // The four leading words are each optional here so that a typo in them
     // still produces a sensible parse.
+    // FIXME: enforces almost none of the "your next line is" phrase right now
     if (is_kw(l, "your")) {
         next_token(l);
         if (strcmp(l->current.text, "next") == 0) next_token(l);
@@ -822,6 +825,7 @@ static void gen_stmts(FILE *out, ASTNode *n) {
         } else if (n->type == NODE_ASSIGN) {
             char operand[64];
             gen_expr(out, n->left);
+            // FIXME: silent no-op if var_operand fails here
             if (var_operand(n->name, operand, sizeof(operand)))
                 fprintf(out, "    mov %s, eax\n", operand);
         } else if (n->type == NODE_CALL) {
@@ -923,6 +927,7 @@ static void gen_func(FILE *out, ASTNode *f) {
  * The runtime library: small assembly routines copied into the generated output.
  * They provide the print and numeric output used by Joseph C programs.
  */
+// FIXME: no VGA scrolling yet; cursor just wraps back to cell 0 after 2000
 static const char *RUNTIME =
 "# putc: write the character in AL at the cursor and advance it.\n"
 "# Wraps back to the top-left after the last cell (there is no scrolling yet).\n"
