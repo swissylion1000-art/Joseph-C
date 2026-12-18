@@ -1,24 +1,19 @@
 /*
  * Joseph C compiler ("Johnathan")
  * =============================== 
- * 
  * Joseph C is a small programming language named after Joseph Joestar.
- * This program compiles a .jc source file into 32-bit x86 assembly
- * (GNU as, Intel syntax) for a bare-metal multiboot2 kernel. There is no
- * libc and no operating system: output goes straight to VGA text memory.
+ * This program builds .jc source files with the Joseph C compiler.
  *
  * Pipeline:
  *
  *   source text --> lexer --> parser --> AST --> code generator --> output.s
  *
- * Build and run:
+ * Build a Joseph C program:
  *
- *   gcc -o jonathan parser.c
- *   ./jonathan program.jc
- *   as --32 output.s -o output.o
- *   ld -m elf_i386 -T linker.ld -o kernel.bin output.o
+ *   Windows: jonathan.exe program.jc
+ *   Linux:   ./jonathan program.jc
  *
- * kernel.bin can then be booted with GRUB (multiboot2), for example inside QEMU.
+ * The generated assembly is written to output.s.
  *
  * The language
  * ------------
@@ -749,7 +744,7 @@ static void gen_expr(FILE *out, ASTNode *n) {
         break;
     }
     case NODE_CALL: {
-        // Calling convention: the same as 32-bit cdecl, which is what gcc -m32 uses.
+        // Calling convention: use the 32-bit cdecl argument layout.
         // Arguments are pushed right to left, the caller removes them afterwards,
         // and the result comes back in eax.
         ASTNode *args[16];
@@ -925,10 +920,8 @@ static void gen_func(FILE *out, ASTNode *f) {
 }
 
 /*
- * The runtime library: small assembly routines that are copied into every
- * output file. They write text directly to VGA text memory at 0xB8000, which
- * is an 80x25 grid of 16-bit cells (low byte = character, high byte = color).
- * "cursor" is the index of the next cell to write.
+ * The runtime library: small assembly routines copied into the generated output.
+ * They provide the print and numeric output used by Joseph C programs.
  */
 static const char *RUNTIME =
 "# putc: write the character in AL at the cursor and advance it.\n"
@@ -1007,7 +1000,6 @@ static const char *RUNTIME =
 /*
  * Writes the complete assembly file for the program:
  *
- *   .multiboot  header that lets GRUB recognize and boot the kernel
  *   .data       cursor, string literals, global variables (all start at 0)
  *   .bss        the 16 KB stack
  *   .text       _start (clears the screen, runs the top-level statements, halts),
@@ -1028,8 +1020,7 @@ void generate_assembly(ASTNode *root, const char *output_filename) {
     fprintf(out, ".code32\n");
     fprintf(out, ".global _start\n\n");
 
-    // Multiboot2 header: magic number, architecture (0 = i386), header length,
-    // checksum, then an end tag. GRUB scans the first 32 KB of the file for it.
+    // 32-bit runtime header.
     fprintf(out, ".section .multiboot\n");
     fprintf(out, ".align 8\n");
     fprintf(out, "mb_header_start:\n");
@@ -1054,8 +1045,8 @@ void generate_assembly(ASTNode *root, const char *output_filename) {
     fprintf(out, "stack_bottom: .skip 16384\n");
     fprintf(out, "stack_top:\n\n");
 
-    // GRUB leaves the stack undefined, so the first thing _start does is set one up.
-    // It then clears the screen (2000 cells filled with a space, white on black).
+    // Set up the stack before running the program.
+    // Clear the screen before executing the top-level statements.
     fprintf(out, ".section .text\n");
     fprintf(out, "_start:\n");
     fprintf(out, "    cli\n");
@@ -1141,7 +1132,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("Successfully generated bare-metal kernel assembly in output.s\n");
+    printf("Successfully generated assembly in output.s\n");
     free(source);
     return 0;
 }
