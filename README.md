@@ -1,4 +1,4 @@
-![Discord](https://img.shields.io/discord/1583375681633648705?logo=discord&logoColor=white&label=Discord&color=5865F2)
+[![Discord](https://img.shields.io/discord/1583375681633648705?logo=discord&logoColor=white&label=Discord&color=5865F2)](https://discord.gg/5WRtHhyFj)
 
 A C-like programming language made in the likeness of JoJo's Bizarre Adventure's Joseph Joestar.
 
