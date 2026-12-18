@@ -1,0 +1,25 @@
+# Compiled executables
+jonathan
+jonathan.exe
+parser
+program
+
+# Compiler outputs and OS artifacts
+output.o
+output.s
+kernel.bin
+joseph.iso
+linker.ld
+iso/
+
+# Standard patterns for future builds
+*.o
+*.exe
+*.bin
+*.iso
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*~
