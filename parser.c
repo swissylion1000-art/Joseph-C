@@ -86,8 +86,8 @@
 
 // Every compiler error starts with one of these, picked at random.
 static const char *PANIC_LINES[] = {
-    "oh no!",
-    "oh shit!",
+    "OHHHHH NOOO",
+    "OHHH SHIT",
     "son ova bitch!",
     "OHH MYY GODDDD"
 };
