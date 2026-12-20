@@ -1,19 +1,42 @@
 /*
  * Joseph C compiler ("Johnathan")
- * =============================== 
+ * ===============================
+ *
  * Joseph C is a small programming language named after Joseph Joestar.
- * This program builds .jc source files with the Joseph C compiler.
+ * This single-file compiler can do two things with a .jc source file:
+ *
+ *   run     Execute it directly with the built-in interpreter. Handy across
+ *           Windows, Linux, and macOS when you just want fast feedback.
+ *   build   Compile it to 32-bit x86 assembly (GNU as, Intel syntax) for a
+ *           bare-metal multiboot2 kernel. No libc, no OS: output goes straight
+ *           to VGA text memory.
+ *
+ * Both modes share the same lexer, parser, and semantic checks, so a program
+ * that one side accepts is accepted by the other.
  *
  * Pipeline:
  *
- *   source text --> lexer --> parser --> AST --> code generator --> output.s
+ *   source --> lexer --> parser --> AST --+--> interpreter                 (run)
+ *                                          |
+ *                                          +--> code generator --> output.s (build)
  *
- * Build a Joseph C program:
+ * Build the compiler:
  *
- *   Windows: jonathan.exe program.jc
- *   Linux:   ./jonathan program.jc
+ *   gcc -O2 -o jonathan parser.c     (use "cc" on macOS, MinGW gcc on Windows)
  *
- * The generated assembly is written to output.s.
+ * Usage:
+ *
+ *   jonathan run program.jc                  run with the interpreter
+ *   jonathan build program.jc                write bare-metal assembly to output.s
+ *   jonathan build -o out.s program.jc       choose the output file
+ *   jonathan program.jc                      same as build (for older scripts)
+ *
+ * Assembling and linking the bare-metal build:
+ *
+ *   as --32 output.s -o output.o
+ *   ld -m elf_i386 -T linker.ld -o kernel.bin output.o
+ *
+ * and booting with GRUB (multiboot2), for example inside QEMU.
  *
  * The language
  * ------------
@@ -32,7 +55,7 @@
  *   // comment                      comment to end of line
  *
  * The words predict, otherwise, hamon, stand and reveal are keywords. They are
- * defined as macros (KW_*) just below, so renaming them is a one-line change.
+ * defined as macros (KW_*) below, so renaming them is a one-line change.
  *
  * Grammar (informal):
  *
@@ -55,10 +78,19 @@
  * Scoping
  * -------
  * Assignments outside any function create globals. Inside a function, any name
- * that is a parameter or is assigned to becomes a local of that function. Reading
- * a name that is not local falls back to the global of that name.
- * 
- * Wryyyyy😋
+ * that is a parameter or is assigned to becomes a local of that function
+ * (shadowing a global if the name collides).
+ *
+ * Differences between run and build
+ * ---------------------------------
+ *   - run prints to stdout; build writes directly to VGA text cells.
+ *   - Both evaluate call arguments right-to-left and wrap 32-bit ints.
+ *   - run catches div-by-zero with runtime_panic(); bare-metal has no IDT yet,
+ *     so dividing by zero there will fault/reset the CPU.
+ *   - run caps recursion at MAX_CALL_DEPTH; bare-metal is bounded by the 16 KB
+ *     stack in .bss.
+ *
+ * Wryyyyy
  */
 
 #include <stdio.h>
@@ -66,25 +98,36 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <time.h>
 
+#ifdef _WIN32
+#define NULL_DEVICE "NUL"
+#else
+#define NULL_DEVICE "/dev/null"
+#endif
+
 /* ====================================================================
- * Keywords
+ * Keywords and limits
  * ==================================================================== */
 
-// Rename these to give Joseph C its own vocabulary.
-// (The print statement, "your next line is", is handled separately below.)
+// Swap these if we ever want to change the Stand/Hamon vocabulary.
+// ("your next line is" is parsed specially in parse_statement.)
 #define KW_FUNC   "stand"
 #define KW_RETURN "reveal"
 #define KW_IF     "predict"
 #define KW_ELSE   "otherwise"
 #define KW_WHILE  "hamon"
 
+// Interpreter recursion guard. Windows only gives ~1 MB of C stack by default,
+// so capping depth keeps runaway recursion from turning into a raw segfault.
+#define MAX_CALL_DEPTH 1000
+
 /* ====================================================================
  * Error reporting
  * ==================================================================== */
 
-// Every compiler error starts with one of these, picked at random.
+// Every panic prefix is rolled at random so broken builds stay on-brand.
 static const char *PANIC_LINES[] = {
     "OHHHHH NOOO",
     "OHHH SHIT",
@@ -92,22 +135,43 @@ static const char *PANIC_LINES[] = {
     "OHH MYY GODDDD"
 };
 
-// Number of errors reported so far. If this is nonzero at the end of parsing or
-// code generation, main() refuses to produce output.
+// Nonzero after parsing or checking means we refuse to run or emit assembly.
 static int error_count = 0;
 
-// Reports an error to stderr. Takes a printf-style format string. The compiler
-// keeps going after an error so that one run can report several problems.
-// FIXME: track line/column numbers in Lexer so errors actually show where it broke
-static void joseph_panic(const char *fmt, ...) {
+// Shared formatter for compile-time and runtime panics.
+// FIXME: track line/column numbers in Lexer so errors actually show where it broke.
+static void vpanic(const char *fmt, va_list ap) {
     int n = (int)(sizeof(PANIC_LINES) / sizeof(PANIC_LINES[0]));
+    fprintf(stderr, "%s ", PANIC_LINES[rand() % n]);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+}
+
+// Compile-time error: bumps error_count and keeps parsing so we can report
+// more than one mistake per run.
+static void joseph_panic(const char *fmt, ...) {
     va_list ap;
     error_count++;
-    fprintf(stderr, "%s ", PANIC_LINES[rand() % n]);
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    vpanic(fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
+}
+
+// Fatal interpreter error: flush stdout first so any prints before the crash
+// are still visible.
+static void runtime_panic(const char *fmt, ...) {
+    va_list ap;
+    fflush(stdout);
+    va_start(ap, fmt);
+    vpanic(fmt, ap);
+    va_end(ap);
+    exit(1);
+}
+
+// Standard refusal message for both build and run modes.
+static int refuse(const char *verb) {
+    fprintf(stderr, "Johnathan found %d error(s) and refuses to %s this.\n", error_count, verb);
+    return 1;
 }
 
 /* ====================================================================
@@ -117,18 +181,17 @@ static void joseph_panic(const char *fmt, ...) {
 typedef enum {
     TOK_NUM,     // 123
     TOK_IDENT,   // names and keywords: x, stand, predict
-    TOK_STRING,  // "text" (quotes are not stored in the token)
+    TOK_STRING,  // "text" (quotes stripped)
     TOK_SYMBOL,  // punctuation and operators: ( ) { } ; , = + == <=
-    TOK_END      // end of input
+    TOK_END      // EOF sentinel
 } TokenType;
 
 typedef struct {
     TokenType type;
-    char text[64];  // longer tokens are truncated to 63 characters
+    char text[64];  // fixed buffer for now; longer tokens clamp at 63 chars
 } Token;
 
-// The lexer is a cursor into the source plus the token currently being looked at.
-// The parser only ever needs to see one token ahead (l->current).
+// Single-token lookahead cursor over the source string.
 typedef struct {
     const char *cursor;
     Token current;
@@ -138,14 +201,13 @@ void init_lexer(Lexer *l, const char *src) {
     l->cursor = src;
 }
 
-// Reads the next token, stores it in l->current, and also returns it.
-// Whitespace and // comments are skipped.
+// Advances to the next token, skipping whitespace and // line comments.
 Token next_token(Lexer *l) {
     const char *p = l->cursor;
     Token t = { TOK_END, "" };
     int n = 0;
 
-    // Skip whitespace and line comments, repeating until neither is left.
+    // Loop so comments followed by whitespace (or stacked comments) all drain.
     for (;;) {
         while (isspace((unsigned char)*p)) p++;
         if (p[0] == '/' && p[1] == '/') {
@@ -168,15 +230,13 @@ Token next_token(Lexer *l) {
         t.type = TOK_IDENT;
         while ((isalnum((unsigned char)*p) || *p == '_') && n < 63) t.text[n++] = *p++;
     } else if (*p == '"') {
-        // No escape sequences yet: a string runs to the next double quote.
-        // FIXME: no escape sequences yet (\n, \", \\, etc.) and truncates silently at 63 chars
+        // FIXME: no escape sequences yet (\n, \", \\) and truncates silently at 63 chars.
         t.type = TOK_STRING;
         p++;
         while (*p && *p != '"' && n < 63) t.text[n++] = *p++;
         if (*p == '"') p++;
     } else {
-        // Anything else is a one-character symbol, except that =, <, > and !
-        // followed by '=' form the two-character operators ==, <=, >=, !=.
+        // Two-char comparison/equality ops take priority over single-char symbols.
         t.type = TOK_SYMBOL;
         t.text[n++] = *p++;
         if ((t.text[0] == '=' || t.text[0] == '<' || t.text[0] == '>' || t.text[0] == '!') && *p == '=')
@@ -190,7 +250,7 @@ Token next_token(Lexer *l) {
 }
 
 /* ====================================================================
- * AST: the tree the parser builds and the code generator walks
+ * AST: the tree the parser builds and both backends walk
  * ==================================================================== */
 
 typedef enum {
@@ -209,25 +269,21 @@ typedef enum {
 } NodeType;
 
 /*
- * One node type is used for everything, with fields reused per kind:
+ * Tagged-ish AST node with fields reused by node kind:
  *
- *   NUM:    int_val = the number
- *   STRING: name = the text; int_val = its index in the string table (set later)
- *   VAR:    name = the variable
- *   BINOP:  name = the operator ("+", "<=", ...), left and right = operands
- *   ASSIGN: name = variable, left = value expression
- *   PRINT:  left = a STRING node or an expression
- *   IF:     left = condition, right = then-block,
- *           extra = else-block, or another IF for "otherwise predict" (or NULL)
- *   WHILE:  left = condition, right = body
- *   FUNC:   name, int_val = parameter count,
- *           extra = parameters (VAR nodes chained by next), right = body
- *   CALL:   name, int_val = argument count,
- *           left = first argument (further arguments chained by next)
- *   RETURN: left = the value, or NULL
+ *   NUM:    int_val = literal value
+ *   STRING: name = text; int_val = string table index (assigned during collect_strings)
+ *   VAR:    name = variable identifier
+ *   BINOP:  name = operator ("+", "<=", ...), left/right = operands
+ *   ASSIGN: name = target variable, left = rhs expression
+ *   PRINT:  left = STRING node or expression
+ *   IF:     left = cond, right = then-block, extra = else-block or nested IF
+ *   WHILE:  left = cond, right = body
+ *   FUNC:   name, int_val = param count, extra = param VAR list, right = body
+ *   CALL:   name, int_val = arg count, left = arg list
+ *   RETURN: left = return expr (or NULL)
  *
- * "next" chains statements together into lists (a block, a program, an
- * argument list). A block is simply a pointer to the first statement.
+ * "next" chains sibling statements, parameters, or call arguments.
  */
 typedef struct ASTNode {
     NodeType type;
@@ -248,25 +304,21 @@ ASTNode *create_node(NodeType type, const char *name, int val) {
 }
 
 /* ====================================================================
- * Parser: recursive descent, one function per grammar rule
+ * Parser: recursive descent
  * ==================================================================== */
 
-// How many function bodies we are currently inside. Used to reject nested
-// functions and "reveal" outside of a function.
+// Tracks whether we are inside a function body so nested defs and top-level
+// reveals get flagged.
 static int func_depth = 0;
 
-// True if the current token is the symbol s. The type check matters: without it
-// the string literal "(" would look like the symbol (.
 static int is_sym(Lexer *l, const char *s) {
     return l->current.type == TOK_SYMBOL && strcmp(l->current.text, s) == 0;
 }
 
-// True if the current token is the identifier (keyword) s.
 static int is_kw(Lexer *l, const char *s) {
     return l->current.type == TOK_IDENT && strcmp(l->current.text, s) == 0;
 }
 
-// Appends n to a singly linked list given by head and tail. NULL is ignored.
 static void list_append(ASTNode **head, ASTNode **tail, ASTNode *n) {
     if (!n) return;
     if (!*head) {
@@ -278,20 +330,11 @@ static void list_append(ASTNode **head, ASTNode **tail, ASTNode *n) {
     }
 }
 
-// Forward declarations: the expression, statement and block parsers call each other.
 ASTNode *parse_expr(Lexer *l);
 ASTNode *parse_statement(Lexer *l);
 ASTNode *parse_block(Lexer *l);
 
-/*
- * Error recovery policy: when a parse function finds something wrong it reports
- * the error with joseph_panic() and returns NULL (or a partial node) instead of
- * stopping. Each loop in the parser makes sure at least one token is consumed
- * per iteration, so a bad program can never cause an infinite loop.
- */
-
-// Parses the argument list of a call. The function name has already been consumed
-// and the current token must be the opening '('.
+// Parses "( expr, expr, ... )" after the caller has already eaten the name.
 static ASTNode *parse_call(Lexer *l, const char *name) {
     next_token(l);
     ASTNode *call = create_node(NODE_CALL, name, 0);
@@ -301,7 +344,6 @@ static ASTNode *parse_call(Lexer *l, const char *name) {
     if (!is_sym(l, ")")) {
         for (;;) {
             ASTNode *arg = parse_expr(l);
-            // Only count arguments that parsed; a broken one was already reported.
             if (arg) {
                 list_append(&head, &tail, arg);
                 call->int_val++;
@@ -323,7 +365,7 @@ ASTNode *parse_factor(Lexer *l) {
     ASTNode *n = NULL;
 
     if (is_sym(l, "-")) {
-        // Unary minus is rewritten as (0 - x) so it needs no special code generation.
+        // Rewrite unary minus as (0 - x) so both codegen and eval stay simple.
         next_token(l);
         n = create_node(NODE_BINOP, "-", 0);
         n->left = create_node(NODE_NUM, "", 0);
@@ -337,7 +379,6 @@ ASTNode *parse_factor(Lexer *l) {
         n = create_node(NODE_NUM, "", atoi(l->current.text));
         next_token(l);
     } else if (l->current.type == TOK_IDENT) {
-        // A name followed by '(' is a function call, otherwise a variable.
         char name[64];
         strcpy(name, l->current.text);
         next_token(l);
@@ -350,7 +391,6 @@ ASTNode *parse_factor(Lexer *l) {
 }
 
 // term := factor { ("*" | "/" | "%") factor }
-// Binds tightest of the binary operators. Left associative.
 ASTNode *parse_term(Lexer *l) {
     ASTNode *left = parse_factor(l);
     while (is_sym(l, "*") || is_sym(l, "/") || is_sym(l, "%")) {
@@ -377,7 +417,6 @@ ASTNode *parse_arith(Lexer *l) {
 }
 
 // expr := arith { compare-op arith }
-// Comparisons bind looser than arithmetic: a + 1 < b * 2 works as expected.
 ASTNode *parse_expr(Lexer *l) {
     ASTNode *left = parse_arith(l);
     while (is_sym(l, "==") || is_sym(l, "!=") || is_sym(l, "<") ||
@@ -391,7 +430,6 @@ ASTNode *parse_expr(Lexer *l) {
     return left;
 }
 
-// Parses "( expr )", the condition of an if or a while.
 static ASTNode *parse_paren_expr(Lexer *l) {
     ASTNode *e = NULL;
     if (is_sym(l, "(")) {
@@ -405,8 +443,6 @@ static ASTNode *parse_paren_expr(Lexer *l) {
     return e;
 }
 
-// block := "{" { statement } "}"
-// Returns the first statement of the block (a linked list), or NULL if empty.
 ASTNode *parse_block(Lexer *l) {
     if (!is_sym(l, "{")) {
         joseph_panic("expected '{'");
@@ -425,8 +461,6 @@ ASTNode *parse_block(Lexer *l) {
     return head;
 }
 
-// function := KW_FUNC NAME "(" [ NAME { "," NAME } ] ")" block
-// The KW_FUNC keyword is the current token when this is called.
 static ASTNode *parse_function(Lexer *l) {
     next_token(l);
 
@@ -440,7 +474,6 @@ static ASTNode *parse_function(Lexer *l) {
     ASTNode *f = create_node(NODE_FUNC, l->current.text, 0);
     next_token(l);
 
-    // Parameters are stored as a chain of VAR nodes in f->extra.
     ASTNode *phead = NULL;
     ASTNode *ptail = NULL;
 
@@ -466,8 +499,6 @@ static ASTNode *parse_function(Lexer *l) {
     return f;
 }
 
-// Parses one statement and returns it, or NULL if nothing useful was produced
-// (end of input, or a syntax error that was already reported).
 ASTNode *parse_statement(Lexer *l) {
     if (l->current.type == TOK_END) return NULL;
 
@@ -491,8 +522,7 @@ ASTNode *parse_statement(Lexer *l) {
         n->right = parse_block(l);
         if (is_kw(l, KW_ELSE)) {
             next_token(l);
-            // "otherwise predict (...)" nests another IF in the else slot,
-            // which is how else-if chains are represented.
+            // Nesting an IF into extra represents "otherwise predict (...)".
             if (is_kw(l, KW_IF)) n->extra = parse_statement(l);
             else n->extra = parse_block(l);
         }
@@ -507,11 +537,8 @@ ASTNode *parse_statement(Lexer *l) {
         return n;
     }
 
-    // Print statement: your next line is( ... );
-    // The four leading words are each optional here so that a typo in them
-    // still produces a sensible parse.
-    // FIXME: enforces almost none of the "your next line is" phrase right now
     if (is_kw(l, "your")) {
+        // FIXME: barely enforces the "your next line is" phrasing right now.
         next_token(l);
         if (strcmp(l->current.text, "next") == 0) next_token(l);
         if (strcmp(l->current.text, "line") == 0) next_token(l);
@@ -533,7 +560,6 @@ ASTNode *parse_statement(Lexer *l) {
         return print_node;
     }
 
-    // A statement starting with a name is either "name = expr;" or "name(args);".
     if (l->current.type == TOK_IDENT) {
         char name[64];
         strcpy(name, l->current.text);
@@ -555,16 +581,15 @@ ASTNode *parse_statement(Lexer *l) {
         return NULL;
     }
 
-    // Unrecognized token: skip it so the caller's loop always makes progress.
+    // Eat unexpected tokens so error recovery always makes forward progress.
     next_token(l);
     return NULL;
 }
 
-// Parses a whole source file into a linked list of top-level statements.
 ASTNode *parse_program(const char *src) {
     Lexer l;
     init_lexer(&l, src);
-    next_token(&l);  // load the first token
+    next_token(&l);
 
     ASTNode *head = NULL;
     ASTNode *tail = NULL;
@@ -576,28 +601,23 @@ ASTNode *parse_program(const char *src) {
 }
 
 /* ====================================================================
- * Symbol tables
+ * Symbol tables (shared by codegen and interpreter layout)
  * ==================================================================== */
 
-// Global variables (assigned outside any function).
 static char var_names[256][64];
 static int var_count = 0;
 
-// String literals, emitted into the data section as str_0, str_1, ...
 static char str_table[256][64];
 static int str_count = 0;
 
-// Counter that makes every generated jump label unique.
 static int label_count = 0;
 
-// Functions: name and parameter count, used to check calls.
 static char func_names[64][64];
 static int func_params[64];
 static int func_count = 0;
 
-// State for the function currently being generated.
-// local_names holds the parameters first (indices 0 .. local_params-1) and then
-// the other local variables.
+// Scratch layout state used both when emitting a function frame and when
+// building FuncInfo for the interpreter.
 static int in_func = 0;
 static const char *cur_func = "";
 static char local_names[64][64];
@@ -627,8 +647,6 @@ static void add_global(const char *name) {
         strcpy(var_names[var_count++], name);
 }
 
-// Registers a local (or parameter) and returns its index. Safe to call twice
-// with the same name.
 static int add_local(const char *name) {
     int i = find_local(name);
     if (i >= 0) return i;
@@ -640,10 +658,6 @@ static int add_local(const char *name) {
     return local_count++;
 }
 
-// The collect_* functions walk the AST before any code is emitted, so that the
-// data section and stack frames can be laid out up front.
-
-// Gives every string literal a number and records its text.
 static void collect_strings(ASTNode *n) {
     for (; n; n = n->next) {
         if (n->type == NODE_STRING && str_count < 256) {
@@ -656,8 +670,6 @@ static void collect_strings(ASTNode *n) {
     }
 }
 
-// Globals come from assignments outside any function.
-// Function bodies are skipped here; they get their own locals.
 static void collect_globals(ASTNode *n) {
     for (; n; n = n->next) {
         if (n->type == NODE_FUNC) continue;
@@ -668,7 +680,6 @@ static void collect_globals(ASTNode *n) {
     }
 }
 
-// Every name assigned inside a function body becomes a local of that function.
 static void collect_locals(ASTNode *n) {
     for (; n; n = n->next) {
         if (n->type == NODE_FUNC) continue;
@@ -679,8 +690,6 @@ static void collect_locals(ASTNode *n) {
     }
 }
 
-// Registers every top-level function so that calls can be checked, including
-// calls that appear before the definition.
 static void collect_funcs(ASTNode *root) {
     for (ASTNode *n = root; n; n = n->next) {
         if (n->type != NODE_FUNC) continue;
@@ -695,9 +704,7 @@ static void collect_funcs(ASTNode *root) {
     }
 }
 
-// Writes the assembly operand for a variable into buf, for example "[ebp + 8]"
-// or "[var_x]". Returns 0 if the variable does not exist.
-// Inside a function, locals and parameters take priority over globals.
+// Locals/params win over globals inside a function; returns 0 if unknown.
 static int var_operand(const char *name, char *buf, size_t size) {
     if (in_func) {
         int i = find_local(name);
@@ -715,18 +722,10 @@ static int var_operand(const char *name, char *buf, size_t size) {
 }
 
 /* ====================================================================
- * Code generation
+ * Code generation (build): AST to bare-metal x86 assembly
  * ==================================================================== */
 
-/*
- * Expressions use a simple stack machine: the result of every expression ends up
- * in eax. For a binary operation we evaluate the left side, push it, evaluate
- * the right side, then pop the left side back and combine them. This is not fast
- * but it is easy to get right, and it never has to track which registers are in
- * use. (A register allocator is a natural future improvement.)
- *
- * Comparisons produce 0 or 1 using the setcc instructions.
- */
+// Stack-machine expression lowering: every expression leaves its result in eax.
 static void gen_expr(FILE *out, ASTNode *n) {
     if (!n) {
         fprintf(out, "    xor eax, eax\n");
@@ -747,9 +746,6 @@ static void gen_expr(FILE *out, ASTNode *n) {
         break;
     }
     case NODE_CALL: {
-        // Calling convention: use the 32-bit cdecl argument layout.
-        // Arguments are pushed right to left, the caller removes them afterwards,
-        // and the result comes back in eax.
         ASTNode *args[16];
         int na = 0;
         int fi = find_func(n->name);
@@ -766,6 +762,7 @@ static void gen_expr(FILE *out, ASTNode *n) {
             break;
         }
 
+        // 32-bit cdecl: right-to-left push, caller pops after return.
         for (int i = na - 1; i >= 0; i--) {
             gen_expr(out, args[i]);
             fprintf(out, "    push eax\n");
@@ -779,14 +776,13 @@ static void gen_expr(FILE *out, ASTNode *n) {
         gen_expr(out, n->left);
         fprintf(out, "    push eax\n");
         gen_expr(out, n->right);
-        fprintf(out, "    mov ecx, eax\n");  // right operand in ecx
-        fprintf(out, "    pop eax\n");       // left operand in eax
+        fprintf(out, "    mov ecx, eax\n");
+        fprintf(out, "    pop eax\n");
 
         if (strcmp(op, "+") == 0) fprintf(out, "    add eax, ecx\n");
         else if (strcmp(op, "-") == 0) fprintf(out, "    sub eax, ecx\n");
         else if (strcmp(op, "*") == 0) fprintf(out, "    imul eax, ecx\n");
-        // cdq sign-extends eax into edx:eax, as idiv requires.
-        // idiv leaves the quotient in eax and the remainder in edx.
+        // cdq sign-extends eax into edx:eax before idiv.
         else if (strcmp(op, "/") == 0) fprintf(out, "    cdq\n    idiv ecx\n");
         else if (strcmp(op, "%") == 0) fprintf(out, "    cdq\n    idiv ecx\n    mov eax, edx\n");
         else {
@@ -810,14 +806,6 @@ static void gen_expr(FILE *out, ASTNode *n) {
     }
 }
 
-/*
- * Emits code for a list of statements. Used for the top level of the program
- * (which becomes the body of _start) and, recursively, for blocks and function
- * bodies. Function definitions are skipped here; gen_func() emits them separately.
- *
- * if and while are compiled to compare-and-jump sequences. Each one takes a fresh
- * number from label_count so that nested statements get distinct labels.
- */
 static void gen_stmts(FILE *out, ASTNode *n) {
     for (; n; n = n->next) {
         if (n->type == NODE_FUNC) {
@@ -825,11 +813,10 @@ static void gen_stmts(FILE *out, ASTNode *n) {
         } else if (n->type == NODE_ASSIGN) {
             char operand[64];
             gen_expr(out, n->left);
-            // FIXME: silent no-op if var_operand fails here
+            // FIXME: silent no-op if var_operand fails here.
             if (var_operand(n->name, operand, sizeof(operand)))
                 fprintf(out, "    mov %s, eax\n", operand);
         } else if (n->type == NODE_CALL) {
-            // A call used as a statement: run it and ignore the result.
             gen_expr(out, n);
         } else if (n->type == NODE_RETURN) {
             gen_expr(out, n->left);
@@ -873,15 +860,12 @@ static void gen_stmts(FILE *out, ASTNode *n) {
 }
 
 /*
- * Emits one function. Stack frame layout (the stack grows downward):
+ * Frame layout:
  *
- *     [ebp + 8 + 4*i]    parameter i
- *     [ebp + 4]          return address
- *     [ebp]              saved caller ebp
- *     [ebp - 4*(k+1)]    local variable k
- *
- * Locals are set to 0 on entry so that reading one before assigning it is
- * well defined. A function that reaches its end without "reveal" returns 0.
+ *   [ebp + 8 + 4*i]  param i
+ *   [ebp + 4]        return addr
+ *   [ebp]            saved ebp
+ *   [ebp - 4*(k+1)]  local k (zeroed on entry)
  */
 static void gen_func(FILE *out, ASTNode *f) {
     in_func = 1;
@@ -889,7 +873,6 @@ static void gen_func(FILE *out, ASTNode *f) {
     local_count = 0;
     local_params = 0;
 
-    // Parameters come first in the local table, then every assigned name.
     for (ASTNode *p = f->extra; p; p = p->next) {
         if (find_local(p->name) >= 0) {
             joseph_panic("duplicate parameter '%s' in '%s'", p->name, f->name);
@@ -913,8 +896,8 @@ static void gen_func(FILE *out, ASTNode *f) {
 
     gen_stmts(out, f->right);
 
-    fprintf(out, "    xor eax, eax\n");          // falling off the end returns 0
-    fprintf(out, ".Lret_%s:\n", f->name);        // "reveal" jumps here
+    fprintf(out, "    xor eax, eax\n");          // implicit 0 return if no reveal hits
+    fprintf(out, ".Lret_%s:\n", f->name);
     fprintf(out, "    mov esp, ebp\n");
     fprintf(out, "    pop ebp\n");
     fprintf(out, "    ret\n\n");
@@ -923,14 +906,10 @@ static void gen_func(FILE *out, ASTNode *f) {
     cur_func = "";
 }
 
-/*
- * The runtime library: small assembly routines copied into the generated output.
- * They provide the print and numeric output used by Joseph C programs.
- */
-// FIXME: no VGA scrolling yet; cursor just wraps back to cell 0 after 2000
+// Bare-metal VGA helpers pasted into every generated .s file.
+// FIXME: no VGA scrolling yet; cursor wraps to cell 0 after 2000 cells.
 static const char *RUNTIME =
-"# putc: write the character in AL at the cursor and advance it.\n"
-"# Wraps back to the top-left after the last cell (there is no scrolling yet).\n"
+"# putc: write AL at cursor and advance.\n"
 "putc:\n"
 "    push edx\n"
 "    mov edx, [cursor]\n"
@@ -938,13 +917,13 @@ static const char *RUNTIME =
 "    jb putc_ok\n"
 "    xor edx, edx\n"
 "putc_ok:\n"
-"    mov ah, 0x0F\n"                          /* white on black */
+"    mov ah, 0x0F\n"
 "    mov [0xB8000 + edx*2], ax\n"
 "    inc edx\n"
 "    mov [cursor], edx\n"
 "    pop edx\n"
 "    ret\n\n"
-"# print_str: print the zero-terminated string at ESI.\n"
+"# print_str: print NUL-terminated string at ESI.\n"
 "print_str:\n"
 "    lodsb\n"
 "    test al, al\n"
@@ -953,7 +932,7 @@ static const char *RUNTIME =
 "    jmp print_str\n"
 "print_str_done:\n"
 "    ret\n\n"
-"# print_newline: move the cursor to the start of the next row (80 cells per row).\n"
+"# print_newline: jump to column 0 of the next 80-cell row.\n"
 "print_newline:\n"
 "    push eax\n"
 "    push ecx\n"
@@ -969,9 +948,7 @@ static const char *RUNTIME =
 "    pop ecx\n"
 "    pop eax\n"
 "    ret\n\n"
-"# print_int: print the signed integer in EAX in decimal.\n"
-"# Digits come out of repeated division by 10 in reverse order, so each digit is\n"
-"# pushed on the stack and then popped (and printed) in the right order.\n"
+"# print_int: print signed EAX in decimal.\n"
 "print_int:\n"
 "    push ebx\n"
 "    push ecx\n"
@@ -981,14 +958,14 @@ static const char *RUNTIME =
 "    test eax, eax\n"
 "    jns print_int_loop\n"
 "    push eax\n"
-"    mov al, 0x2D\n"                          /* '-' */
+"    mov al, 0x2D\n"
 "    call putc\n"
 "    pop eax\n"
 "    neg eax\n"
 "print_int_loop:\n"
 "    xor edx, edx\n"
 "    div ebx\n"
-"    add dl, 0x30\n"                          /* digit to ASCII */
+"    add dl, 0x30\n"
 "    push edx\n"
 "    inc ecx\n"
 "    test eax, eax\n"
@@ -1002,21 +979,9 @@ static const char *RUNTIME =
 "    pop ebx\n"
 "    ret\n";
 
-/*
- * Writes the complete assembly file for the program:
- *
- *   .data       cursor, string literals, global variables (all start at 0)
- *   .bss        the 16 KB stack
- *   .text       _start (clears the screen, runs the top-level statements, halts),
- *               then every function, then the runtime routines
- */
-void generate_assembly(ASTNode *root, const char *output_filename) {
-    FILE *out = fopen(output_filename, "w");
-    if (!out) {
-        joseph_panic("could not open output file %s", output_filename);
-        return;
-    }
-
+// Emits multiboot2 header, data/bss, _start, functions, and VGA runtime.
+// run_program() calls this into NULL_DEVICE first so both modes share checks.
+static void emit_program(FILE *out, ASTNode *root) {
     collect_strings(root);
     collect_globals(root);
     collect_funcs(root);
@@ -1025,7 +990,6 @@ void generate_assembly(ASTNode *root, const char *output_filename) {
     fprintf(out, ".code32\n");
     fprintf(out, ".global _start\n\n");
 
-    // 32-bit runtime header.
     fprintf(out, ".section .multiboot\n");
     fprintf(out, ".align 8\n");
     fprintf(out, "mb_header_start:\n");
@@ -1050,8 +1014,6 @@ void generate_assembly(ASTNode *root, const char *output_filename) {
     fprintf(out, "stack_bottom: .skip 16384\n");
     fprintf(out, "stack_top:\n\n");
 
-    // Set up the stack before running the program.
-    // Clear the screen before executing the top-level statements.
     fprintf(out, ".section .text\n");
     fprintf(out, "_start:\n");
     fprintf(out, "    cli\n");
@@ -1064,7 +1026,6 @@ void generate_assembly(ASTNode *root, const char *output_filename) {
 
     gen_stmts(out, root);
 
-    // When the program finishes, halt the CPU forever.
     fprintf(out, "halt_loop:\n");
     fprintf(out, "    cli\n");
     fprintf(out, "    hlt\n");
@@ -1074,70 +1035,368 @@ void generate_assembly(ASTNode *root, const char *output_filename) {
         if (n->type == NODE_FUNC) gen_func(out, n);
 
     fputs(RUNTIME, out);
+}
 
+void generate_assembly(ASTNode *root, const char *output_filename) {
+    FILE *out = fopen(output_filename, "w");
+    if (!out) {
+        joseph_panic("could not open output file %s", output_filename);
+        return;
+    }
+    emit_program(out, root);
     fclose(out);
+}
+
+/* ====================================================================
+ * Interpreter (run): walks the AST directly
+ * ==================================================================== */
+
+// Slot layout per function (params first, then locals).
+typedef struct {
+    ASTNode *node;
+    int nparams;
+    int nlocals;
+    char names[64][64];
+} FuncInfo;
+
+static FuncInfo func_info[64];
+static int32_t *global_values = NULL;
+
+// Active call frame pointers; NULL when running top-level statements.
+static FuncInfo *cur_fn = NULL;
+static int32_t *cur_slots = NULL;
+static int call_depth = 0;
+
+// Side-channel return value used when exec_stmts unwinds with EXEC_RETURN.
+static int32_t return_value = 0;
+
+typedef enum { EXEC_OK, EXEC_RETURN } ExecStatus;
+
+static int32_t eval(ASTNode *n);
+static ExecStatus exec_stmts(ASTNode *n);
+static int32_t call_function(int fi, const int32_t *args);
+
+static void build_func_info(ASTNode *root) {
+    for (ASTNode *n = root; n; n = n->next) {
+        if (n->type != NODE_FUNC) continue;
+        int fi = find_func(n->name);
+        if (fi < 0) continue;
+
+        in_func = 1;
+        cur_func = n->name;
+        local_count = 0;
+        local_params = 0;
+        for (ASTNode *p = n->extra; p; p = p->next) {
+            add_local(p->name);
+            local_params++;
+        }
+        collect_locals(n->right);
+
+        FuncInfo *info = &func_info[fi];
+        info->node = n;
+        info->nparams = local_params;
+        info->nlocals = local_count;
+        for (int i = 0; i < local_count; i++)
+            strcpy(info->names[i], local_names[i]);
+
+        in_func = 0;
+        cur_func = "";
+    }
+}
+
+static int32_t *lookup(const char *name) {
+    if (cur_fn) {
+        for (int i = 0; i < cur_fn->nlocals; i++)
+            if (strcmp(cur_fn->names[i], name) == 0) return &cur_slots[i];
+    }
+    int g = find_var(name);
+    return g >= 0 ? &global_values[g] : NULL;
+}
+
+static int32_t eval(ASTNode *n) {
+    if (!n) return 0;
+
+    switch (n->type) {
+    case NODE_NUM:
+        return n->int_val;
+
+    case NODE_VAR: {
+        int32_t *slot = lookup(n->name);
+        return slot ? *slot : 0;
+    }
+
+    case NODE_CALL: {
+        int fi = find_func(n->name);
+        ASTNode *arg_nodes[16];
+        int32_t args[16];
+        int na = 0;
+        if (fi < 0) return 0;
+        for (ASTNode *a = n->left; a && na < 16; a = a->next) arg_nodes[na++] = a;
+        // Evaluate right-to-left to match cdecl/codegen argument order.
+        for (int i = na - 1; i >= 0; i--) args[i] = eval(arg_nodes[i]);
+        return call_function(fi, args);
+    }
+
+    case NODE_BINOP: {
+        int32_t a = eval(n->left);
+        int32_t b = eval(n->right);
+        const char *op = n->name;
+
+        // Unsigned arithmetic avoids signed-overflow UB and matches x86 wrap.
+        uint32_t ua = (uint32_t)a;
+        uint32_t ub = (uint32_t)b;
+
+        if (strcmp(op, "+") == 0) return (int32_t)(ua + ub);
+        if (strcmp(op, "-") == 0) return (int32_t)(ua - ub);
+        if (strcmp(op, "*") == 0) return (int32_t)(ua * ub);
+        if (strcmp(op, "/") == 0) {
+            if (b == 0) runtime_panic("division by zero");
+            if (b == -1) return (int32_t)(0u - ua);  // dodge INT_MIN / -1 UB
+            return a / b;
+        }
+        if (strcmp(op, "%") == 0) {
+            if (b == 0) runtime_panic("division by zero");
+            if (b == -1) return 0;
+            return a % b;
+        }
+        if (strcmp(op, "==") == 0) return a == b;
+        if (strcmp(op, "!=") == 0) return a != b;
+        if (strcmp(op, "<") == 0)  return a < b;
+        if (strcmp(op, ">") == 0)  return a > b;
+        if (strcmp(op, "<=") == 0) return a <= b;
+        if (strcmp(op, ">=") == 0) return a >= b;
+        return a;
+    }
+
+    default:
+        return 0;
+    }
+}
+
+static ExecStatus exec_stmts(ASTNode *n) {
+    for (; n; n = n->next) {
+        switch (n->type) {
+        case NODE_ASSIGN: {
+            int32_t value = eval(n->left);
+            int32_t *slot = lookup(n->name);
+            if (slot) *slot = value;
+            break;
+        }
+        case NODE_CALL:
+            eval(n);
+            break;
+        case NODE_RETURN:
+            return_value = n->left ? eval(n->left) : 0;
+            return EXEC_RETURN;
+        case NODE_PRINT:
+            if (n->left && n->left->type == NODE_STRING) printf("%s\n", n->left->name);
+            else printf("%d\n", (int)eval(n->left));
+            break;
+        case NODE_IF: {
+            ExecStatus status = EXEC_OK;
+            if (eval(n->left)) status = exec_stmts(n->right);
+            else if (n->extra) status = exec_stmts(n->extra);
+            if (status == EXEC_RETURN) return EXEC_RETURN;
+            break;
+        }
+        case NODE_WHILE:
+            while (eval(n->left)) {
+                if (exec_stmts(n->right) == EXEC_RETURN) return EXEC_RETURN;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return EXEC_OK;
+}
+
+static int32_t call_function(int fi, const int32_t *args) {
+    FuncInfo *fn = &func_info[fi];
+
+    if (call_depth >= MAX_CALL_DEPTH)
+        runtime_panic("stack overflow: '%s' is more than %d calls deep", fn->node->name, MAX_CALL_DEPTH);
+
+    // Heap-allocate slots so deep recursion does not eat the host stack.
+    int32_t *slots = (int32_t *)calloc(fn->nlocals > 0 ? fn->nlocals : 1, sizeof(int32_t));
+    if (!slots) runtime_panic("out of memory");
+    for (int i = 0; i < fn->nparams; i++) slots[i] = args[i];
+
+    FuncInfo *saved_fn = cur_fn;
+    int32_t *saved_slots = cur_slots;
+    cur_fn = fn;
+    cur_slots = slots;
+    call_depth++;
+
+    return_value = 0;
+    ExecStatus status = exec_stmts(fn->node->right);
+    int32_t result = (status == EXEC_RETURN) ? return_value : 0;
+
+    call_depth--;
+    cur_fn = saved_fn;
+    cur_slots = saved_slots;
+    free(slots);
+    return result;
+}
+
+static int run_program(ASTNode *root) {
+    // Dry-run codegen into NULL_DEVICE to catch bad names/arities before running.
+    FILE *sink = fopen(NULL_DEVICE, "w");
+    if (!sink) {
+        joseph_panic("could not open %s", NULL_DEVICE);
+        return 1;
+    }
+    emit_program(sink, root);
+    fclose(sink);
+    if (error_count > 0) return refuse("run");
+
+    build_func_info(root);
+    global_values = (int32_t *)calloc(var_count > 0 ? var_count : 1, sizeof(int32_t));
+    if (!global_values) runtime_panic("out of memory");
+
+    exec_stmts(root);
+
+    free(global_values);
+    return 0;
 }
 
 /* ====================================================================
  * Driver
  * ==================================================================== */
 
-// Usage: jonathan <source_file.jc>
-// Reads the file, parses it, generates output.s, and exits with status 1 if any
-// errors were reported along the way (in which case no output.s is left behind).
-int main(int argc, char **argv) {
-    srand((unsigned)time(NULL));  // so each run picks different panic lines
+static void usage(const char *prog) {
+    printf("Joseph C compiler (Johnathan)\n\n");
+    printf("Usage:\n");
+    printf("  %s run <file.jc>                  run a program with the interpreter\n", prog);
+    printf("  %s build [-o out.s] <file.jc>     compile to bare-metal x86 assembly\n", prog);
+    printf("  %s <file.jc>                      same as build\n", prog);
+    printf("  %s --help                         show this message\n\n", prog);
+    printf("Options for build:\n");
+    printf("  -o <file>             output file (default: output.s)\n");
+    printf("  --target baremetal    the only target for now\n");
+    printf("  -v                    list the top-level statements that were parsed\n");
+}
 
-    if (argc < 2) {
-        printf("Usage: %s <source_file.jc>\n", argv[0]);
-        return 1;
-    }
-
-    FILE *f = fopen(argv[1], "r");
+// Binary read keeps CRLF handling in the lexer, strips UTF-8 BOM, and rejects UTF-16.
+static char *read_source(const char *path) {
+    FILE *f = fopen(path, "rb");
     if (!f) {
-        joseph_panic("could not open file %s", argv[1]);
-        return 1;
+        joseph_panic("could not open file %s", path);
+        return NULL;
     }
 
-    // Read the whole file into memory as one zero-terminated string.
     fseek(f, 0, SEEK_END);
     long length = ftell(f);
     fseek(f, 0, SEEK_SET);
+    if (length < 0) {
+        fclose(f);
+        joseph_panic("could not read file %s", path);
+        return NULL;
+    }
 
-    char *source = (char *)malloc(length + 1);
-    fread(source, 1, length, f);
-    source[length] = '\0';
+    char *buf = (char *)malloc((size_t)length + 1);
+    if (!buf) {
+        fclose(f);
+        joseph_panic("out of memory");
+        return NULL;
+    }
+    size_t got = fread(buf, 1, (size_t)length, f);
+    buf[got] = '\0';
     fclose(f);
 
-    printf("Parsing file %s...\n", argv[1]);
+    unsigned char b0 = (unsigned char)buf[0];
+    unsigned char b1 = got > 1 ? (unsigned char)buf[1] : 0;
+    unsigned char b2 = got > 2 ? (unsigned char)buf[2] : 0;
+
+    if (got >= 2 && ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF))) {
+        free(buf);
+        joseph_panic("%s looks like a UTF-16 file; save it as UTF-8 or plain ASCII", path);
+        return NULL;
+    }
+    if (got >= 3 && b0 == 0xEF && b1 == 0xBB && b2 == 0xBF)
+        memmove(buf, buf + 3, got - 2);
+
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    srand((unsigned)time(NULL));
+
+    if (argc < 2) {
+        usage(argv[0]);
+        return 1;
+    }
+    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        usage(argv[0]);
+        return 0;
+    }
+
+    // Keep legacy "jonathan file.jc" invocations working by defaulting to build.
+    int run_mode = 0;
+    int first = 1;
+    if (strcmp(argv[1], "run") == 0) {
+        run_mode = 1;
+        first = 2;
+    } else if (strcmp(argv[1], "build") == 0) {
+        first = 2;
+    }
+
+    const char *input = NULL;
+    const char *output = "output.s";
+    int verbose = 0;
+
+    for (int i = first; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            output = argv[++i];
+        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+            const char *target = argv[++i];
+            if (strcmp(target, "baremetal") != 0) {
+                joseph_panic("unknown target '%s' (supported: baremetal)", target);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "-v") == 0) {
+            verbose = 1;
+        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            joseph_panic("unknown option '%s'", argv[i]);
+            return 1;
+        } else if (!input) {
+            input = argv[i];
+        } else {
+            joseph_panic("only one source file is supported");
+            return 1;
+        }
+    }
+
+    if (!input) {
+        usage(argv[0]);
+        return 1;
+    }
+
+    char *source = read_source(input);
+    if (!source) return 1;
+
+    if (!run_mode) printf("Parsing file %s...\n", input);
     ASTNode *program = parse_program(source);
+    free(source);  // AST nodes keep their own copies of names and strings
 
+    if (error_count > 0) return refuse(run_mode ? "run" : "compile");
+
+    if (run_mode) return run_program(program);
+
+    if (verbose) {
+        int count = 1;
+        for (ASTNode *n = program; n; n = n->next)
+            printf("Statement %d: node type %d\n", count++, n->type);
+    }
+
+    generate_assembly(program, output);
+
+    // Delete partial output if codegen caught an undefined var or bad arity.
     if (error_count > 0) {
-        fprintf(stderr, "Johnathan found %d error(s) and refuses to compile this.\n", error_count);
-        free(source);
-        return 1;
+        remove(output);
+        return refuse("compile");
     }
 
-    // Debug aid: list the top-level statements (numbers are NodeType values).
-    int count = 1;
-    ASTNode *current = program;
-    while (current) {
-        printf("Statement %d: node type %d\n", count++, current->type);
-        current = current->next;
-    }
-
-    generate_assembly(program, "output.s");
-
-    // Some errors (undefined names, wrong argument counts) are only found during
-    // code generation, so check again and discard the half-made output.
-    if (error_count > 0) {
-        remove("output.s");
-        fprintf(stderr, "Johnathan found %d error(s) and refuses to compile this.\n", error_count);
-        free(source);
-        return 1;
-    }
-
-    printf("Successfully generated assembly in output.s\n");
-    free(source);
+    printf("Successfully generated assembly in %s\n", output);
     return 0;
 }
